@@ -1,5 +1,6 @@
 param(
-    [string[]]$NTPServer
+    [string[]]$NTPServer,
+    [switch]$AsDateTime
 )
 BEGIN {
     function SwapEndianness {
@@ -162,7 +163,7 @@ BEGIN {
         $localSendTime = [DateTime]::UtcNow
         #[uint64]$LocalSendTimestamp = Convert-DateTimeToNTPTimestamp -dateTime $localSendTime
         #Creating timestamp from the current local time and store it in the bytes with index 40 - 47. The NTP Server
-        copies this timestamp to the Originating Timestamp field of the response.
+        #copies this timestamp to the Originating Timestamp field of the response.
         [System.BitConverter]::GetBytes((Convert-DateTimeToNTPTimestamp -dateTime([DateTime]::UtcNow))).CopyTo($ntpData, $IdxServerReplyTime)
         [int32]$BytesSentReceived = $socket.Send($ntpData);
         $BytesSentReceived = $socket.Receive($ntpData);
@@ -203,8 +204,7 @@ BEGIN {
         [int32]$TempRootDelaySigned =
         [System.BitConverter]::ToInt32(([System.BitConverter]::GetBytes($TempRootDelay)), 0)
         [single]$fRootDelay = ([Single]$TempRootDelaySigned) / (1 -shl 16)
-        [uint32]$RootDispersion = SwapEndianness -SwapValue ([System.BitConverter]::ToUInt32($ntpData,
-                $IdxRootDispersion))
+        [uint32]$RootDispersion = SwapEndianness -SwapValue ([System.BitConverter]::ToUInt32($ntpData, $IdxRootDispersion))
         [int32]$RootDispersionSigned = $RootDispersion -band (-bnot ([uint32]1 -shl 31 ))
         if ($RootDispersion -band ([uint32]1 -shl 31 )) {
             $RootDispersionSigned = $RootDispersionSigned -bor ([int32]1 -shl 31)
@@ -243,7 +243,15 @@ BEGIN {
         
 PROCESS {
     foreach ($NTPSrv in $NTPServer) {
-        Get-NetworkTime $NTPSrv
+       
+           $NTPObj= Get-NetworkTime $NTPSrv 
+            If($AsDateTime) {
+                $NTPObj.TransmitTimestamp
+            }
+            else {
+                $NTPObj
+            }
+        
     }
 }
         
