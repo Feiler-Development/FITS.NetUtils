@@ -1,6 +1,9 @@
 param(
     [string[]]$NTPServer,
-    [switch]$AsDateTime
+    [validateSet(3, 4)]
+    [byte]$NTPVersion = 4,
+    [switch]$AsDateTime,
+    [switch]$PreferIPv6
 )
 BEGIN {
     function SwapEndianness {
@@ -132,7 +135,8 @@ BEGIN {
             Authenticator information. #>
 
         $TicksPerSecond = [timespan]::TicksPerSecond
-        $ntpData = New-Object byte[] 48
+        $ntpDataSend = New-Object byte[] 48
+        $ntpData = New-Object byte[] 1024
         [byte[]]$IdxReferenceIdentifier = 12, 13, 14, 15
         [byte] $IdxRootDelay = 4;
         [byte] $IdxRootDispersion = 8;
@@ -140,32 +144,45 @@ BEGIN {
         [byte] $IdxOriginatingTimestamp = 24;
         [byte] $IdxReceiveTimestamp = 32;
         [byte] $IdxServerReplyTime = 40;
+       # [byte] $IdxExtensionFieldsStart = 48;
         #Setting the Leap Indicator, Version Number and Mode values
-        $ntpData[0] = 0x1B; #LI = 0 (no warning), VN = 3 (IPv4 only), Mode = 3 (Client Mode)
-        $ntpData[0] = 0 -shl 6
-        $ntpData[0] = $ntpData[0] -bor (3 -shl 3) #Version
-        $ntpData[0] = $ntpData[0] -bor 3 # NTP Mode
+       # $ntpData[0] = (0 -shl 6) -bor (($NTPVersion -band 7) -shl 3) -bor (3) # 0x1B; #LI = 0 (no warning), VN = 3 (IPv4 only), Mode = 3 (Client Mode)
+        $ntpDataSend[0] = 0 -shl 6
+        $ntpDataSend[0] = $ntpDataSend[0] -bor (($NTPVersion -band 7) -shl 3) #Version
+        $ntpDataSend[0] = $ntpDataSend[0] -bor 3 # NTP Mode
 
-        $addresses = [System.Net.Dns]::GetHostEntry($ntpServer).AddressList;
-
+        [IPAddress[]]$addresses = [IPAddress[]]@([System.Net.Dns]::GetHostEntry($ntpServer).AddressList)
+        if($preferIPv6) {
+            $addresses = ([ipaddress[]]@($addresses.Where({ $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6 }))+([ipaddress[]]@($addresses.Where({ $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork }))))
+        } else {
+            $addresses = ([ipaddress[]]@($addresses.Where({ $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork }))+([ipaddress[]]@($addresses.Where({ $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6 }))))
+        }
+        $isIPv6 = $PreferIPv6 -and $addresses[0].AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6
+        if(-not $isIPv6 -and $preferIPv6) {
+            Write-Warning "No IPv6 address was found for the NTP server $ntpServer. Using IPv4 address $($addresses[0]) instead."
+        }
         #The UDP port number assigned to NTP is 123
         $ipEndPoint = new-object IPEndpoint($addresses[0], 123)
+
         #NTP uses UDP
 
-        $socket = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetwork,
-            [System.Net.Sockets.SocketType]::Dgram, [System.Net.Sockets.ProtocolType]::Udp)
-
+        if ($isIPv6) {
+            $socket = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetworkV6, [System.Net.Sockets.SocketType]::Dgram, [System.Net.Sockets.ProtocolType]::Udp)
+        }
+        else {
+            $socket = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.SocketType]::Dgram, [System.Net.Sockets.ProtocolType]::Udp)
+        }
         $socket.Connect($ipEndPoint);
 
         #Stops code hang if NTP is blocked
         $socket.ReceiveTimeout = 6000;
         $socket.SendTimeout = 3000;
-        $localSendTime = [DateTime]::UtcNow
+        # $localSendTime = [DateTime]::UtcNow
         #[uint64]$LocalSendTimestamp = Convert-DateTimeToNTPTimestamp -dateTime $localSendTime
         #Creating timestamp from the current local time and store it in the bytes with index 40 - 47. The NTP Server
         #copies this timestamp to the Originating Timestamp field of the response.
-        [System.BitConverter]::GetBytes((Convert-DateTimeToNTPTimestamp -dateTime([DateTime]::UtcNow))).CopyTo($ntpData, $IdxServerReplyTime)
-        [int32]$BytesSentReceived = $socket.Send($ntpData);
+        [System.BitConverter]::GetBytes((Convert-DateTimeToNTPTimestamp -dateTime([DateTime]::UtcNow))).CopyTo($ntpDataSend, $IdxServerReplyTime)
+        [int32]$BytesSentReceived = $socket.Send($ntpDataSend);
         $BytesSentReceived = $socket.Receive($ntpData);
         $LocalReciveTime = [DateTime]::UtcNow
         $LocalReciveTimestamp = Convert-DateTimeToNTPTimestamp -dateTime $LocalReciveTime
@@ -189,6 +206,9 @@ BEGIN {
             [string]$ReferenceIdentifier = $enc.GetString($ntpData[$IdxReferenceIdentifier])
 
         }
+        elseif($isIPv6) {
+              [string]$ReferenceIdentifier = [BitConverter]::ToString($ntpData[$IdxReferenceIdentifier])
+        }
         else {
             [ipaddress]$ReferenceIdentifier = [ipaddress]::new($ntpData[$IdxReferenceIdentifier])
         }
@@ -198,11 +218,10 @@ BEGIN {
 
         [uint64]$ReceiveTimestamp = [System.BitConverter]::ToUInt64($ntpData, $IdxReceiveTimestamp)
         [uint64]$ServerReplayTime = [System.BitConverter]::ToUInt64($ntpData, $IdxserverReplyTime)
-        [uint32]$TempRootDelay = SwapEndianness -x $RootDelay
+        # [uint32]$TempRootDelay = SwapEndianness -x $RootDelay
         [uint32]$RootDelay = [System.BitConverter]::ToUInt32($ntpData, $IdxRootDelay)
         [uint32]$TempRootDelay = SwapEndianness -SwapValue $RootDelay
-        [int32]$TempRootDelaySigned =
-        [System.BitConverter]::ToInt32(([System.BitConverter]::GetBytes($TempRootDelay)), 0)
+        [int32]$TempRootDelaySigned = [System.BitConverter]::ToInt32(([System.BitConverter]::GetBytes($TempRootDelay)), 0)
         [single]$fRootDelay = ([Single]$TempRootDelaySigned) / (1 -shl 16)
         [uint32]$RootDispersion = SwapEndianness -SwapValue ([System.BitConverter]::ToUInt32($ntpData, $IdxRootDispersion))
         [int32]$RootDispersionSigned = $RootDispersion -band (-bnot ([uint32]1 -shl 31 ))
@@ -244,13 +263,13 @@ BEGIN {
 PROCESS {
     foreach ($NTPSrv in $NTPServer) {
        
-           $NTPObj= Get-NetworkTime $NTPSrv 
-            If($AsDateTime) {
-                $NTPObj.TransmitTimestamp
-            }
-            else {
-                $NTPObj
-            }
+        $NTPObj = Get-NetworkTime $NTPSrv 
+        If ($AsDateTime) {
+            $NTPObj.TransmitTimestamp
+        }
+        else {
+            $NTPObj
+        }
         
     }
 }
