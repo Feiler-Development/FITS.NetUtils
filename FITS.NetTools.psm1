@@ -1,4 +1,4 @@
-#region helper functions
+#region private helper functions (not exported)
 function SwapEndianness {
     param(
         [ValidateScript({ if ($_ -is [uint64] -or $_ -is [uint32]) { $true } else { write-warning "Invalid datatype" } })]
@@ -51,7 +51,6 @@ function SwapEndianness {
     }
     return $retValue
 }
-
 function Convert-DateTimeToNTPTimestamp {
     param(
         [DateTime] $dateTime
@@ -69,8 +68,6 @@ function Convert-DateTimeToNTPTimestamp {
     [uint64] $Timestamp = SwapEndianness $Timestamp
     return $Timestamp
 }
-
-
 function Convert-NTPTimeStampToDateTime {
     param(
         [uint64]$NTPTimeField,
@@ -338,7 +335,7 @@ function Get-NetworkTime {
     return $ReturnObj
 }
     
-#endregion helper functions
+#endregion private helper functions
 function Get-NTPTime {
     [cmdletbinding(DefaultParameterSetName = "DefaultSettings")]
     param(
@@ -421,3 +418,5 @@ function Get-NTPTime {
         }
     }
 } 
+
+Export-ModuleMember -Function 'Get-NTPTime'
