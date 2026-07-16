@@ -158,7 +158,29 @@ function Get-NetworkTime {
     )
     $connectError = $false
     $sendReciveError = $false
-
+    $ReturnObj = New-Object psobject -Property $([ordered]@{
+            LeapIndicator       = [byte]3
+            Version             = [byte]0
+            Mode                = [byte]0
+            Stratum             = [byte]15
+            Poll                = [byte]0
+            Precision           = [byte]0
+            RootDelay           = [single]0.0
+            RootDispersion      = [single]0.0
+            ReferenceIdentifier = $null
+            ReferenceTimestamp  = [datetime]::MinValue 
+            OriginateTimestamp  = [datetime]::MinValue 
+            ReceiveTimestamp    = [datetime]::MinValue 
+            TransmitTimestamp   = [datetime]::MinValue 
+            UsedNTPServer       = ""
+            UsedNTPServerIP     = [ipaddress]::Parse("0.0.0.0")
+            LocalReciveTime     = [datetime]::MinValue
+            RoundtripDelay      = [double]0.0
+            Offset              = [double]0.0
+            connectError        = $false
+            sendReciveError     = $false
+            isValid             = $false
+        })
     <# NTP Paket format Leap Indicator (LI) 2 bits A code warning of an impending leap second to be inserted or
             deleted in the NTP timescale. The bit values are defined as follows: 00: no warning / 01: last minute has 61
             seconds / 10: last minute has 59 seconds / 11: alarm condition (clock not synchronized) VN (Version Number)
@@ -220,6 +242,7 @@ function Get-NetworkTime {
 
     #Creating timestamp from the current local time and store it in the bytes with index 40 - 47. The NTP Server
     #copies this timestamp to the Originating Timestamp field of the response.
+  
     [System.BitConverter]::GetBytes((Convert-DateTimeToNTPTimestamp -dateTime([DateTime]::UtcNow))).CopyTo($ntpDataSend, $IdxServerReplyTime)
     [int32]$BytesSentReceived = 0
     if (-not $connectError) {
@@ -237,76 +260,86 @@ function Get-NetworkTime {
             $socket.Dispose();
         }
     }
-    $LocalReciveTime = [DateTime]::UtcNow
-    $LocalReciveTimestamp = Convert-DateTimeToNTPTimestamp -dateTime $LocalReciveTime
-    $LocalReciveTimeFromTS = Convert-NTPTimeStampToDateTime -NTPTimeField $LocalReciveTimestamp
+    if ($connectError -eq $false -and $sendReciveError -eq $false) {
+        $LocalReciveTime = [DateTime]::UtcNow
+        $LocalReciveTimestamp = Convert-DateTimeToNTPTimestamp -dateTime $LocalReciveTime
+        $LocalReciveTimeFromTS = Convert-NTPTimeStampToDateTime -NTPTimeField $LocalReciveTimestamp
 
-    $enc = [System.Text.Encoding]::ASCII
-    #Offset to get to the "Transmit Timestamp" field (time at which the reply
-    #departed the server for the client, in 64-bit timestamp format."
-    [uint32]$Header = [System.BitConverter]::ToUInt32($ntpData, 0)
-    [byte]$leap = $Header -shr 6 -band 3
-    [byte]$ServerVersion = $Header -shr 3 -band 7
-    [byte]$NTPMode = $Header -band 7
-    [byte]$stratum = $Header -shr 8 -band 255
-    [byte]$poll = $header -shr 16 -band 255
-    [byte]$Precision = $header -shr 24 -band 255
-    [uint32]$RootDelay = [System.BitConverter]::ToUInt32($ntpData, $IdxRootDelay)
-    [uint32]$RootDispersion = [System.BitConverter]::ToUInt32($ntpData, $IdxRootDispersion)
-    if ($stratum -eq 1) {
-        [string]$ReferenceIdentifier = $enc.GetString($ntpData[$IdxReferenceIdentifier])
+        $enc = [System.Text.Encoding]::ASCII
+        #Offset to get to the "Transmit Timestamp" field (time at which the reply
+        #departed the server for the client, in 64-bit timestamp format."
+        [uint32]$Header = [System.BitConverter]::ToUInt32($ntpData, 0)
+        [byte]$leap = $Header -shr 6 -band 3
+        [byte]$ServerVersion = $Header -shr 3 -band 7
+        [byte]$NTPMode = $Header -band 7
+        [byte]$stratum = $Header -shr 8 -band 255
+        [byte]$poll = $header -shr 16 -band 255
+        [byte]$Precision = $header -shr 24 -band 255
+        [uint32]$RootDelay = [System.BitConverter]::ToUInt32($ntpData, $IdxRootDelay)
+        [uint32]$RootDispersion = [System.BitConverter]::ToUInt32($ntpData, $IdxRootDispersion)
+        if ($stratum -eq 1) {
+            [string]$ReferenceIdentifier = $enc.GetString($ntpData[$IdxReferenceIdentifier])
 
-    }
-    elseif ($isIPv6) {
-        [string]$ReferenceIdentifier = [BitConverter]::ToString($ntpData[$IdxReferenceIdentifier])
+        }
+        elseif ($isIPv6) {
+            [string]$ReferenceIdentifier = [BitConverter]::ToString($ntpData[$IdxReferenceIdentifier])
+        }
+        else {
+            [ipaddress]$ReferenceIdentifier = [ipaddress]::new($ntpData[$IdxReferenceIdentifier])
+        }
+
+        [uint64]$ReferenceTimestamp = [System.BitConverter]::ToUInt64($ntpData, $idxReferenceTimestamp)
+        [uint64]$OriginateTimestamp = [System.BitConverter]::ToUInt64($ntpData, $IdxOriginatingTimestamp)
+
+        [uint64]$ReceiveTimestamp = [System.BitConverter]::ToUInt64($ntpData, $IdxReceiveTimestamp)
+        [uint64]$ServerReplayTime = [System.BitConverter]::ToUInt64($ntpData, $IdxserverReplyTime)
+        [uint32]$RootDelay = [System.BitConverter]::ToUInt32($ntpData, $IdxRootDelay)
+        [uint32]$TempRootDelay = SwapEndianness -SwapValue $RootDelay
+        [int32]$TempRootDelaySigned = [System.BitConverter]::ToInt32(([System.BitConverter]::GetBytes($TempRootDelay)), 0)
+        [single]$fRootDelay = ([Single]$TempRootDelaySigned) / (1 -shl 16)
+        [uint32]$RootDispersion = SwapEndianness -SwapValue ([System.BitConverter]::ToUInt32($ntpData, $IdxRootDispersion))
+        [int32]$RootDispersionSigned = $RootDispersion -band (-bnot ([uint32]1 -shl 31 ))
+        if ($RootDispersion -band ([uint32]1 -shl 31 )) {
+            $RootDispersionSigned = $RootDispersionSigned -bor ([int32]1 -shl 31)
+        }
+        [single]$fRootDispersion = ([single]$RootDispersionSigned) / (1 -shl 16)
+
+        $ReceiveTime = Convert-NTPTimeStampToDateTime -NTPTimeField $ReceiveTimestamp
+        $ReferenceTime = Convert-NTPTimeStampToDateTime -NTPTimeField $ReferenceTimestamp
+        $OriginateTime = Convert-NTPTimeStampToDateTime -NTPTimeField $OriginateTimestamp
+        $networkDateTime = Convert-NTPTimeStampToDateTime -NTPTimeField $ServerReplayTime
+    
+
+        $ReturnObj.LeapIndicator = $leap
+        $ReturnObj.Version = $ServerVersion
+        $ReturnObj.Mode = $NTPMode
+        $ReturnObj.Stratum = $stratum
+        $ReturnObj.Poll = $poll
+        $ReturnObj.Precision = $Precision
+        $ReturnObj.RootDelay = $fRootDelay
+        $ReturnObj.RootDispersion = $fRootDispersion
+        $ReturnObj.ReferenceIdentifier = $ReferenceIdentifier
+        $ReturnObj.ReferenceTimestamp = $ReferenceTime
+        $ReturnObj.OriginateTimestamp = $OriginateTime
+        $ReturnObj.ReceiveTimestamp = $ReceiveTime
+        $ReturnObj.TransmitTimestamp = $networkDateTime
+        $ReturnObj.UsedNTPServer = $ntpServer
+        $ReturnObj.UsedNTPServerIP = $ntpServerAddress
+        $ReturnObj.LocalReciveTime = $LocalReciveTime
+        $ReturnObj.RoundtripDelay = ($LocalReciveTimeFromTS - $OriginateTime).TotalSeconds - ($networkDateTime - $ReceiveTime).TotalSeconds
+        $ReturnObj.Offset = ((( $ReceiveTime.Ticks / $TicksPerSecond) + ($networkDateTime.ticks / $TicksPerSecond)) - (($LocalReciveTimeFromTS.Ticks / $TicksPerSecond) + ($OriginateTime.Ticks / $TicksPerSecond))) / 2
+        $ReturnObj.connectError = $connectError
+        $ReturnObj.sendReciveError = $sendReciveError
+        $ReturnObj.isValid = $true
+        
     }
     else {
-        [ipaddress]$ReferenceIdentifier = [ipaddress]::new($ntpData[$IdxReferenceIdentifier])
+        $ReturnObj.connectError = $connectError
+        $ReturnObj.sendReciveError = $sendReciveError
+        $ReturnObj.UsedNTPServer = $ntpServer
+        $ReturnObj.UsedNTPServerIP = $ntpServerAddress
+        $ReturnObj.isValid = $false
     }
-
-    [uint64]$ReferenceTimestamp = [System.BitConverter]::ToUInt64($ntpData, $idxReferenceTimestamp)
-    [uint64]$OriginateTimestamp = [System.BitConverter]::ToUInt64($ntpData, $IdxOriginatingTimestamp)
-
-    [uint64]$ReceiveTimestamp = [System.BitConverter]::ToUInt64($ntpData, $IdxReceiveTimestamp)
-    [uint64]$ServerReplayTime = [System.BitConverter]::ToUInt64($ntpData, $IdxserverReplyTime)
-    [uint32]$RootDelay = [System.BitConverter]::ToUInt32($ntpData, $IdxRootDelay)
-    [uint32]$TempRootDelay = SwapEndianness -SwapValue $RootDelay
-    [int32]$TempRootDelaySigned = [System.BitConverter]::ToInt32(([System.BitConverter]::GetBytes($TempRootDelay)), 0)
-    [single]$fRootDelay = ([Single]$TempRootDelaySigned) / (1 -shl 16)
-    [uint32]$RootDispersion = SwapEndianness -SwapValue ([System.BitConverter]::ToUInt32($ntpData, $IdxRootDispersion))
-    [int32]$RootDispersionSigned = $RootDispersion -band (-bnot ([uint32]1 -shl 31 ))
-    if ($RootDispersion -band ([uint32]1 -shl 31 )) {
-        $RootDispersionSigned = $RootDispersionSigned -bor ([int32]1 -shl 31)
-    }
-    [single]$fRootDispersion = ([single]$RootDispersionSigned) / (1 -shl 16)
-
-    $ReceiveTime = Convert-NTPTimeStampToDateTime -NTPTimeField $ReceiveTimestamp
-    $ReferenceTime = Convert-NTPTimeStampToDateTime -NTPTimeField $ReferenceTimestamp
-    $OriginateTime = Convert-NTPTimeStampToDateTime -NTPTimeField $OriginateTimestamp
-    $networkDateTime = Convert-NTPTimeStampToDateTime -NTPTimeField $ServerReplayTime
-
-    $ReturnObj = New-Object psobject -Property $([ordered]@{
-            LeapIndicator       = $leap
-            Version             = $ServerVersion
-            Mode                = $NTPMode
-            Stratum             = $stratum
-            Poll                = $poll
-            Precision           = $Precision
-            RootDelay           = $fRootDelay
-            RootDispersion      = $fRootDispersion
-            ReferenceIdentifier = $ReferenceIdentifier
-            ReferenceTimestamp  = $ReferenceTime
-            OriginateTimestamp  = $OriginateTime
-            ReceiveTimestamp    = $ReceiveTime
-            TransmitTimestamp   = $networkDateTime
-            UsedNTPServer       = $ntpServer
-            UsedNTPServerIP     = $ntpServerAddress
-            LocalReciveTime     = $LocalReciveTime
-            RoundtripDelay      = ($LocalReciveTimeFromTS - $OriginateTime).TotalSeconds - ($networkDateTime - $ReceiveTime).TotalSeconds
-            Offset              = ((( $ReceiveTime.Ticks / $TicksPerSecond) + ($networkDateTime.ticks / $TicksPerSecond)) - (($LocalReciveTimeFromTS.Ticks / $TicksPerSecond) + ($OriginateTime.Ticks / $TicksPerSecond))) / 2
-            connectError        = $connectError
-            sendReciveError     = $sendReciveError
-        })
     return $ReturnObj
 }
 #endregion private helper functions
