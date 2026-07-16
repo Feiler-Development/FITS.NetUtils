@@ -51,6 +51,7 @@ function SwapEndianness {
     }
     return $retValue
 }
+
 function Convert-DateTimeToNTPTimestamp {
     param(
         [DateTime] $dateTime
@@ -68,6 +69,8 @@ function Convert-DateTimeToNTPTimestamp {
     [uint64] $Timestamp = SwapEndianness $Timestamp
     return $Timestamp
 }
+
+
 function Convert-NTPTimeStampToDateTime {
     param(
         [uint64]$NTPTimeField,
@@ -124,7 +127,6 @@ function Get-NTPServerAddresses {
             return
         }
     }
-    # [IPAddress[]]$addresses = [IPAddress[]]@([System.Net.Dns]::GetHostEntry($ntpServer).AddressList)
     if ($OnlyIPv6) {
         $addresses = [ipaddress[]]@($addresses.Where({ $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6 }))
     }
@@ -138,7 +140,7 @@ function Get-NTPServerAddresses {
         $addresses = ([ipaddress[]]@($addresses.Where({ $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork })) + ([ipaddress[]]@($addresses.Where({ $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6 }))))
     }
     if ($addresses.Count -eq 0) {
-        Write-Warning "No IP addresses found for NTP server $ntpServer or IP addressdoes not match the specified address family. Please check the NTP server name or IP address and try again."
+        Write-Warning "No IP addresses found for NTP server $ntpServer or IP address does not match the specified address family. Please check the NTP server name or IP address and try again."
         return
     }
     return $(new-object psobject -Property $([ordered]@{
@@ -157,10 +159,6 @@ function Get-NetworkTime {
     $connectError = $false
     $sendReciveError = $false
 
-    # $ntpServer = "time.windows.com"
-
-    <# $ntpServer="ptbtime1.ptb.de" $ntpServer="time.uni-paderborn.de" #>
-    # NTP message size - 16 bytes of the digest (RFC 2030)
     <# NTP Paket format Leap Indicator (LI) 2 bits A code warning of an impending leap second to be inserted or
             deleted in the NTP timescale. The bit values are defined as follows: 00: no warning / 01: last minute has 61
             seconds / 10: last minute has 59 seconds / 11: alarm condition (clock not synchronized) VN (Version Number)
@@ -190,23 +188,10 @@ function Get-NetworkTime {
     [byte] $IdxServerReplyTime = 40;
     # [byte] $IdxExtensionFieldsStart = 48;
     #Setting the Leap Indicator, Version Number and Mode values
-    # $ntpData[0] = (0 -shl 6) -bor (($NTPVersion -band 7) -shl 3) -bor (3) # 0x1B; #LI = 0 (no warning), VN = 3 (IPv4 only), Mode = 3 (Client Mode)
     $ntpDataSend[0] = 0 -shl 6
     $ntpDataSend[0] = $ntpDataSend[0] -bor (($NTPVersion -band 7) -shl 3) #Version
     $ntpDataSend[0] = $ntpDataSend[0] -bor 3 # NTP Mode
-    <#
-        [IPAddress[]]$addresses = [IPAddress[]]@([System.Net.Dns]::GetHostEntry($ntpServer).AddressList)
-        if ($preferIPv6) {
-            $addresses = ([ipaddress[]]@($addresses.Where({ $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6 })) + ([ipaddress[]]@($addresses.Where({ $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork }))))
-        }
-        else {
-            $addresses = ([ipaddress[]]@($addresses.Where({ $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork })) + ([ipaddress[]]@($addresses.Where({ $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6 }))))
-        }
-        $isIPv6 = $PreferIPv6 -and $addresses[0].AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6
-        if (-not $isIPv6 -and $preferIPv6) {
-            Write-Warning "No IPv6 address was found for the NTP server $ntpServer. Using IPv4 address $($addresses[0]) instead."
-        }
-            #>
+
     #The UDP port number assigned to NTP is 123
     $ipEndPoint = new-object IPEndpoint($ntpServerAddress, 123)
 
@@ -228,14 +213,11 @@ function Get-NetworkTime {
         Write-Warning "Error connecting to NTP server $ntpServer at IP address $($ntpServerAddress). Error: $_"
         $connectError = $true
         $sendReciveError = $true
-           
+
         $socket.Close();
         $socket.Dispose();
     }
-    #       if (-not $connectError) {
 
-    # $localSendTime = [DateTime]::UtcNow
-    #[uint64]$LocalSendTimestamp = Convert-DateTimeToNTPTimestamp -dateTime $localSendTime
     #Creating timestamp from the current local time and store it in the bytes with index 40 - 47. The NTP Server
     #copies this timestamp to the Originating Timestamp field of the response.
     [System.BitConverter]::GetBytes((Convert-DateTimeToNTPTimestamp -dateTime([DateTime]::UtcNow))).CopyTo($ntpDataSend, $IdxServerReplyTime)
@@ -254,11 +236,9 @@ function Get-NetworkTime {
             $socket.Close();
             $socket.Dispose();
         }
-    } 
-    #if( -not $sendReciveError) {
+    }
     $LocalReciveTime = [DateTime]::UtcNow
     $LocalReciveTimestamp = Convert-DateTimeToNTPTimestamp -dateTime $LocalReciveTime
-    #$LocalReciveTimestampLE = SwapEndianness $LocalReciveTimestamp
     $LocalReciveTimeFromTS = Convert-NTPTimeStampToDateTime -NTPTimeField $LocalReciveTimestamp
 
     $enc = [System.Text.Encoding]::ASCII
@@ -289,7 +269,6 @@ function Get-NetworkTime {
 
     [uint64]$ReceiveTimestamp = [System.BitConverter]::ToUInt64($ntpData, $IdxReceiveTimestamp)
     [uint64]$ServerReplayTime = [System.BitConverter]::ToUInt64($ntpData, $IdxserverReplyTime)
-    # [uint32]$TempRootDelay = SwapEndianness -x $RootDelay
     [uint32]$RootDelay = [System.BitConverter]::ToUInt32($ntpData, $IdxRootDelay)
     [uint32]$TempRootDelay = SwapEndianness -SwapValue $RootDelay
     [int32]$TempRootDelaySigned = [System.BitConverter]::ToInt32(([System.BitConverter]::GetBytes($TempRootDelay)), 0)
@@ -328,14 +307,10 @@ function Get-NetworkTime {
             connectError        = $connectError
             sendReciveError     = $sendReciveError
         })
-    #         }
-    #$networkDateTime - $ReceiveTime
-           
-    #      }
     return $ReturnObj
 }
-    
 #endregion private helper functions
+
 function Get-NTPTime {
     [cmdletbinding(DefaultParameterSetName = "DefaultSettings")]
     param(
@@ -365,9 +340,7 @@ function Get-NTPTime {
         [switch]$AsDateTime
     )
     BEGIN {
-
         $getNTPAddressFunctionParams = new-object hashtable
-    
 
         foreach ($param in $PSBoundParameters.Keys) {
             switch ($param) {
@@ -377,7 +350,7 @@ function Get-NTPTime {
             }
         }
     }
-        
+
     PROCESS {
         foreach ($NTPSrv in $NTPServer) {
             $NTPServerAddresses = Get-NTPServerAddresses -ntpServer $NTPSrv @getNTPAddressFunctionParams
@@ -385,7 +358,6 @@ function Get-NTPTime {
                 $maxIdx = 0
             }
             elseIf ($AddressSelectionMode -eq "Failover" -or $AddressSelectionMode -eq "All" -or $AddressSelectionMode -eq "BestSyncDistance") {
-   
                 $maxIdx = $NTPServerAddresses.Addresses.Count - 1
             }
             else {
@@ -395,15 +367,15 @@ function Get-NTPTime {
             $breakAfterSuccess = $false
             for ($i = 0; $i -le $maxIdx; $i++) {
                 $NTPServerAddress = $NTPServerAddresses.Addresses[$i]
-            
-                Write-Verbose "Using NTP server $NTPSrv with IP address $NTPServerAddress"  
+
+                Write-Verbose "Using NTP server $NTPSrv with IP address $NTPServerAddress"
                 $NTPObj = Get-NetworkTime -ntpServer $NTPSrv -ntpServerAddress $NTPServerAddress -NTPVersion $NTPVersion
                 if ($AddressSelectionMode -eq "Failover" -and ($NTPObj.connectError -eq $true -or $NTPObj.sendReciveError -eq $true)) {
                     continue
                 }
                 elseif ($AddressSelectionMode -eq "Failover" -and ($NTPObj.connectError -eq $false -and $NTPObj.sendReciveError -eq $false)) {
                     $breakAfterSuccess = $true
-                } 
+                }
                 If ($AsDateTime) {
                     $NTPObj.TransmitTimestamp
                 }
@@ -414,9 +386,8 @@ function Get-NTPTime {
                     break
                 }
             }
-        
         }
     }
-} 
+}
 
 Export-ModuleMember -Function 'Get-NTPTime'
