@@ -177,6 +177,7 @@ function Get-NetworkTime {
             LocalReciveTime     = [datetime]::MinValue
             RoundtripDelay      = [double]0.0
             Offset              = [double]0.0
+            SyncDistance        = [double]([double]::MaxValue)
             connectError        = $false
             sendReciveError     = $false
             isValid             = $false
@@ -242,10 +243,9 @@ function Get-NetworkTime {
 
     #Creating timestamp from the current local time and store it in the bytes with index 40 - 47. The NTP Server
     #copies this timestamp to the Originating Timestamp field of the response.
-  
-    [System.BitConverter]::GetBytes((Convert-DateTimeToNTPTimestamp -dateTime([DateTime]::UtcNow))).CopyTo($ntpDataSend, $IdxServerReplyTime)
     [int32]$BytesSentReceived = 0
     if (-not $connectError) {
+        [System.BitConverter]::GetBytes((Convert-DateTimeToNTPTimestamp -dateTime([DateTime]::UtcNow))).CopyTo($ntpDataSend, $IdxServerReplyTime)
         try {
             $BytesSentReceived = $socket.Send($ntpDataSend);
             $BytesSentReceived = $socket.Receive($ntpData);
@@ -260,6 +260,9 @@ function Get-NetworkTime {
             $socket.Dispose();
         }
     }
+
+    # Erst jetzt, mit dem aktuellen (ggf. im catch gesetzten) Wert von $sendReciveError,
+    # wird entschieden, ob der Antwortpuffer geparst wird oder nicht.
     if ($connectError -eq $false -and $sendReciveError -eq $false) {
         $LocalReciveTime = [DateTime]::UtcNow
         $LocalReciveTimestamp = Convert-DateTimeToNTPTimestamp -dateTime $LocalReciveTime
@@ -328,6 +331,9 @@ function Get-NetworkTime {
         $ReturnObj.LocalReciveTime = $LocalReciveTime
         $ReturnObj.RoundtripDelay = ($LocalReciveTimeFromTS - $OriginateTime).TotalSeconds - ($networkDateTime - $ReceiveTime).TotalSeconds
         $ReturnObj.Offset = ((( $ReceiveTime.Ticks / $TicksPerSecond) + ($networkDateTime.ticks / $TicksPerSecond)) - (($LocalReciveTimeFromTS.Ticks / $TicksPerSecond) + ($OriginateTime.Ticks / $TicksPerSecond))) / 2
+        # Synchronization Distance (RFC 5905): je kleiner, desto vertrauenswuerdiger die Zeitquelle.
+        # Kombiniert die Serverqualitaet (RootDispersion/RootDelay) mit der eigenen Messunsicherheit (Roundtrip).
+        $ReturnObj.SyncDistance = [double]$fRootDispersion + ([double]$fRootDelay / 2) + ($ReturnObj.RoundtripDelay / 2)
         $ReturnObj.connectError = $connectError
         $ReturnObj.sendReciveError = $sendReciveError
         $ReturnObj.isValid = $true
@@ -341,6 +347,74 @@ function Get-NetworkTime {
         $ReturnObj.isValid = $false
     }
     return $ReturnObj
+}
+
+function Invoke-NTPQueryParallel {
+    # Fragt mehrere Adressen desselben NTP-Servers parallel ab (RunspacePool statt
+    # sequenzieller Schleife), damit die Gesamtlaufzeit vom langsamsten einzelnen
+    # Server dominiert wird statt von der Summe aller Roundtrips/Timeouts.
+    param(
+        [string]$ntpServer,
+        [ipaddress[]]$ntpServerAddresses,
+        [byte]$NTPVersion
+    )
+
+    if ($null -eq $ntpServerAddresses -or $ntpServerAddresses.Count -eq 0) {
+        return @()
+    }
+
+    # Ein frischer Runspace kennt unsere Modulfunktionen nicht automatisch - sie
+    # muessen explizit ins InitialSessionState uebernommen werden.
+    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    foreach ($fn in @('Get-NetworkTime', 'Convert-DateTimeToNTPTimestamp', 'Convert-NTPTimeStampToDateTime', 'SwapEndianness')) {
+        $def = Get-Content -Path "function:$fn"
+        $entry = New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($fn, $def)
+        $iss.Commands.Add($entry)
+    }
+
+    $maxThreads = [Math]::Min(8, $ntpServerAddresses.Count)
+    $pool = [runspacefactory]::CreateRunspacePool(1, $maxThreads, $iss, $Host)
+    $pool.Open()
+
+    $jobs = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($addr in $ntpServerAddresses) {
+            $ps = [powershell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript({
+                    param($srv, $address, $ver)
+                    Get-NetworkTime -ntpServer $srv -ntpServerAddress $address -NTPVersion $ver
+                })
+            [void]$ps.AddArgument($ntpServer)
+            [void]$ps.AddArgument($addr)
+            [void]$ps.AddArgument($NTPVersion)
+
+            $job = New-Object psobject -Property ([ordered]@{
+                    PowerShell = $ps
+                    Handle     = $ps.BeginInvoke()
+                    Address    = $addr
+                })
+            $jobs.Add($job)
+        }
+
+        $results = New-Object System.Collections.Generic.List[object]
+        foreach ($job in $jobs) {
+            try {
+                $results.AddRange(@($job.PowerShell.EndInvoke($job.Handle)))
+            }
+            catch {
+                Write-Warning "Error running parallel NTP query for $ntpServer at IP address $($job.Address). Error: $_"
+            }
+            finally {
+                $job.PowerShell.Dispose()
+            }
+        }
+        return $results
+    }
+    finally {
+        $pool.Close()
+        $pool.Dispose()
+    }
 }
 #endregion private helper functions
 
@@ -387,14 +461,43 @@ function Get-NTPTime {
     PROCESS {
         foreach ($NTPSrv in $NTPServer) {
             $NTPServerAddresses = Get-NTPServerAddresses -ntpServer $NTPSrv @getNTPAddressFunctionParams
+            if ($null -eq $NTPServerAddresses -or $NTPServerAddresses.Addresses.Count -eq 0) {
+                # Get-NTPServerAddresses hat bereits eine Write-Warning ausgegeben (DNS-Fehler
+                # oder keine Adresse der gewuenschten Familie) - hier gibt es nichts mehr zu tun.
+                continue
+            }
+
+            if ($AddressSelectionMode -eq "All" -or $AddressSelectionMode -eq "BestSyncDistance") {
+                Write-Verbose "Querying all $($NTPServerAddresses.Addresses.Count) address(es) of $NTPSrv in parallel"
+                $allResults = Invoke-NTPQueryParallel -ntpServer $NTPSrv -ntpServerAddresses $NTPServerAddresses.Addresses -NTPVersion $NTPVersion
+
+                if ($AddressSelectionMode -eq "All") {
+                    foreach ($NTPObj in $allResults) {
+                        if ($AsDateTime) { $NTPObj.TransmitTimestamp } else { $NTPObj }
+                    }
+                }
+                else {
+                    # BestSyncDistance: kleinste Synchronization Distance unter den gueltigen Antworten gewinnt.
+                    $best = $allResults | Where-Object { $_.isValid } | Sort-Object -Property SyncDistance | Select-Object -First 1
+                    if ($null -eq $best) {
+                        Write-Warning "No valid NTP response received from any address of $NTPSrv."
+                    }
+                    elseif ($AsDateTime) {
+                        $best.TransmitTimestamp
+                    }
+                    else {
+                        $best
+                    }
+                }
+                continue
+            }
+
+            # First / Failover: bewusst sequenziell, weil die Reihenfolge der Adressen
+            # (z.B. IPv6 zuerst bei -PreferIPv6) hier Teil des gewuenschten Verhaltens ist.
             if ($AddressSelectionMode -eq "First") {
                 $maxIdx = 0
             }
-            elseIf ($AddressSelectionMode -eq "Failover" -or $AddressSelectionMode -eq "All" -or $AddressSelectionMode -eq "BestSyncDistance") {
-                $maxIdx = $NTPServerAddresses.Addresses.Count - 1
-            }
             else {
-                Write-Warning "Invalid AddressSelectionMode specified. Using default value 'Failover'."
                 $maxIdx = $NTPServerAddresses.Addresses.Count - 1
             }
             $breakAfterSuccess = $false
@@ -403,10 +506,10 @@ function Get-NTPTime {
 
                 Write-Verbose "Using NTP server $NTPSrv with IP address $NTPServerAddress"
                 $NTPObj = Get-NetworkTime -ntpServer $NTPSrv -ntpServerAddress $NTPServerAddress -NTPVersion $NTPVersion
-                if ($AddressSelectionMode -eq "Failover" -and ($NTPObj.connectError -eq $true -or $NTPObj.sendReciveError -eq $true)) {
+                if ($AddressSelectionMode -eq "Failover" -and -not $NTPObj.isValid) {
                     continue
                 }
-                elseif ($AddressSelectionMode -eq "Failover" -and ($NTPObj.connectError -eq $false -and $NTPObj.sendReciveError -eq $false)) {
+                elseif ($AddressSelectionMode -eq "Failover" -and $NTPObj.isValid) {
                     $breakAfterSuccess = $true
                 }
                 If ($AsDateTime) {

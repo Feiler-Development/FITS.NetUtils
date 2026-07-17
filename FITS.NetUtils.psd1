@@ -1,6 +1,6 @@
 @{
     RootModule           = 'FITS.NetUtils.psm1'
-    ModuleVersion        = '0.1.0'
+    ModuleVersion        = '0.2.0'
     GUID                 = 'a71b4ffb-e063-47c8-8fd9-5da9776707dc'
     Author               = 'Daniel Feiler'
     CompanyName          = 'FITS'

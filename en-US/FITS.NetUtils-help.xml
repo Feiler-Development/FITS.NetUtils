@@ -138,8 +138,9 @@
           <maml:para>Controls how a server's resolved addresses are used when there is more than one:</maml:para>
           <maml:para>- First: only the first resolved address is queried (fastest, no failover).</maml:para>
           <maml:para>- Failover (default): addresses are tried in order until one succeeds; the first successful result is returned and remaining addresses are skipped.</maml:para>
-          <maml:para>- All: every resolved address is queried and a separate result object is returned for each one, including failed attempts (see connectError / sendReciveError).</maml:para>
-          <maml:para>- BestSyncDistance: reserved for a future version; currently behaves like All.</maml:para>
+          <maml:para>- All: every resolved address is queried in parallel and a separate result object is returned for each one, including failed attempts (see isValid).</maml:para>
+          <maml:para>- BestSyncDistance: every resolved address is queried in parallel, and only the single result with the smallest Synchronization Distance (RFC 5905: RootDispersion + RootDelay/2 + local Roundtrip/2) among the valid responses is returned. Failed addresses are ignored; if none respond, a warning is written and nothing is returned.</maml:para>
+          <maml:para>All and BestSyncDistance query addresses concurrently (up to 8 at a time) via a runspace pool, so total runtime is dominated by the slowest responding address rather than the sum of all of them.</maml:para>
         </maml:description>
         <command:parameterValue required="true">String</command:parameterValue>
         <dev:type><maml:name>String</maml:name></dev:type>
@@ -174,7 +175,9 @@
           <maml:para>ReferenceTimestamp, OriginateTimestamp, ReceiveTimestamp, TransmitTimestamp - the four NTP timestamps, converted to local [DateTime] values.</maml:para>
           <maml:para>UsedNTPServer, UsedNTPServerIP - the server name as passed in and the specific IP address that was actually queried.</maml:para>
           <maml:para>LocalReciveTime, RoundtripDelay, Offset - locally measured reply arrival time, round-trip delay, and clock offset, all in seconds.</maml:para>
-          <maml:para>connectError, sendReciveError - booleans indicating whether the UDP connection or the send/receive exchange failed for this address. When true, the timestamp fields are meaningless (derived from an empty reply buffer) and should be ignored.</maml:para>
+          <maml:para>SyncDistance - Synchronization Distance per RFC 5905 (RootDispersion + RootDelay/2 + RoundtripDelay/2, in seconds); the value used to pick the winner in BestSyncDistance mode. Only meaningful when isValid is true.</maml:para>
+          <maml:para>connectError, sendReciveError - booleans indicating whether the UDP connection or the send/receive exchange failed for this address.</maml:para>
+          <maml:para>isValid - true only if a complete, parseable reply was received for this address. When false, all fields above are placeholder/sentinel values (MinValue timestamps, LeapIndicator 3 / Stratum 15 to mark "unsynchronized") and should be ignored.</maml:para>
         </maml:description>
       </command:returnValue>
     </command:returnValues>
@@ -211,6 +214,13 @@
         <dev:code>Get-NTPTime -NTPServer '129.6.15.28' -NTPVersion 3</dev:code>
         <dev:remarks>
           <maml:para>Queries a literal IPv4 address directly (no DNS resolution) using the older NTPv3 protocol version.</maml:para>
+        </dev:remarks>
+      </command:example>
+      <command:example>
+        <maml:title>-------------------------- EXAMPLE 5 --------------------------</maml:title>
+        <dev:code>Get-NTPTime -NTPServer pool.ntp.org -AddressSelectionMode BestSyncDistance</dev:code>
+        <dev:remarks>
+          <maml:para>Queries every address behind pool.ntp.org in parallel and returns only the single result with the smallest synchronization distance.</maml:para>
         </dev:remarks>
       </command:example>
     </command:examples>
